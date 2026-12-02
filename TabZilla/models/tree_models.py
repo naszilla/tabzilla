@@ -27,9 +27,9 @@ class XGBoost(BaseModel):
 
         self.params["verbosity"] = 1
 
+        self.params["tree_method"] = "hist"
         if args.use_gpu:
-            self.params["tree_method"] = "gpu_hist"
-            self.params["gpu_id"] = args.gpu_ids[0]
+            self.params["device"] = f"cuda:{args.gpu_ids[0]}"
 
         if args.objective == "regression":
             self.params["objective"] = "reg:squarederror"
@@ -42,9 +42,17 @@ class XGBoost(BaseModel):
             self.params["objective"] = "binary:logistic"
             self.params["eval_metric"] = "auc"
 
+    def _to_dmatrix(self, X, label=None):
+        if isinstance(X, xgb.DMatrix):
+            return X
+        ft = None
+        if getattr(self.args, "cat_idx", None):
+            ft = ["c" if i in self.args.cat_idx else "q" for i in range(X.shape[1])]
+        return xgb.DMatrix(X, label=label, feature_types=ft, enable_categorical=bool(ft))
+
     def fit(self, X, y, X_val=None, y_val=None):
-        train = xgb.DMatrix(X, label=y)
-        val = xgb.DMatrix(X_val, label=y_val)
+        train = self._to_dmatrix(X, label=y)
+        val = self._to_dmatrix(X_val, label=y_val)
         eval_list = [(val, "eval")]
         self.model = xgb.train(
             self.params,
@@ -58,10 +66,11 @@ class XGBoost(BaseModel):
         return [], []
 
     def predict(self, X):
-        X = xgb.DMatrix(X)
+        X = self._to_dmatrix(X)
         return super().predict(X)
 
     def predict_proba(self, X):
+        X = self._to_dmatrix(X)
         probabilities = self.model.predict(X)
 
         if self.args.objective == "binary":
@@ -152,12 +161,17 @@ class CatBoost(BaseModel):
 
         return [], []
 
-    def predict(self, X):
-        if self.args.cat_idx:
+    def _prepare_cat(self, X):
+        if getattr(self.args, "cat_idx", None):
             X = X.astype("object")
             X[:, self.args.cat_idx] = X[:, self.args.cat_idx].astype("int")
+        return X
 
-        return super().predict(X)
+    def predict(self, X):
+        return super().predict(self._prepare_cat(X))
+
+    def predict_proba(self, X):
+        return super().predict_proba(self._prepare_cat(X))
 
     @classmethod
     def define_trial_parameters(cls, trial, args):
@@ -228,7 +242,6 @@ class LightGBM(BaseModel):
                 lgb.early_stopping(self.args.early_stopping_rounds),
                 lgb.log_evaluation(self.args.logging_period),
             ],
-            categorical_feature=self.args.cat_idx,
         )
 
         return [], []
@@ -261,14 +274,14 @@ class LightGBM(BaseModel):
             "num_leaves": int(np.round(np.power(2, rs.uniform(1, 12)))),
             "lambda_l1": np.power(10, rs.uniform(-8, 1)),
             "lambda_l2": np.power(10, rs.uniform(-8, 1)),
-            "learning_rate": 3.0 * np.power(10, rs.uniform(-2, 1)),
+            "learning_rate": 3.0 * np.power(10, rs.uniform(-2, -1)),
         }
         return params
 
     @classmethod
     def default_parameters(cls):
         params = {
-            "num_leaves": 512,
+            "num_leaves": 31,
             "lambda_l1": 1e-3,
             "lambda_l2": 1e-3,
             "learning_rate": 0.08,
